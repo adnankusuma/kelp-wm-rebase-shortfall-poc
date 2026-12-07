@@ -35,6 +35,13 @@ interface IOracle {
 interface IPool {
     function nodeDelegatorQueue(uint256) external view returns (address);
     function transferAssetToLRTUnstakingVault(address, uint256) external;
+    function transferAssetToNodeDelegator(uint256, address, uint256) external;
+    function isNodeDelegator(address) external view returns (uint256);
+    function getNodeDelegatorQueue() external view returns (address[] memory);
+    function maxNodeDelegatorLimit() external view returns (uint256);
+    function updateMaxNodeDelegatorLimit(uint256) external;
+    function addNodeDelegatorContractToQueue(address[] calldata) external;
+    function removeNodeDelegatorContractFromQueue(address) external;
     function paused() external view returns (bool);
     function unpause() external;
 }
@@ -374,5 +381,207 @@ contract R1ShortfallTest is Test {
         steth.transfer(WM, shortfall + 1 ether);
         (, uint256 firstRevert2,) = _completeInOrder();
         assertEq(firstRevert2, type(uint256).max, "donation must restore completions");
+    }
+
+    /// @dev Current shortfall: remaining fixed claims minus WM balance.
+    function _shortfall() internal returns (uint256) {
+        (uint256 remSum,) = _remainingClaims();
+        uint256 bal = steth.balanceOf(WM);
+        require(remSum > bal, "no shortfall");
+        return remSum - bal;
+    }
+
+    /// @dev True if completing the oldest still-frozen mapped request reverts.
+    function _frozenCompletionReverts() internal returns (bool) {
+        address user;
+        vm.pauseGasMetering();
+        for (uint256 i = 0; i < unlockedNonces.length; i++) {
+            (, uint256 expected,) = wm.withdrawalRequests(wm.getRequestId(STETH, unlockedNonces[i]));
+            if (expected > 0 && userOfNonce[unlockedNonces[i]] != address(0)) {
+                user = userOfNonce[unlockedNonces[i]];
+                break;
+            }
+        }
+        vm.resumeGasMetering();
+        if (user == address(0)) return false;
+        vm.prank(OPERATOR_ADDR);
+        try wm.completeWithdrawalForUser(STETH, user, "") {
+            return false;
+        } catch {
+            return true;
+        }
+    }
+
+    /// @dev Reach the f=5% shortfall state; returns the shortfall.
+    function _reachF5Shortfall() internal returns (uint256 shortfall0) {
+        _shrinkAll(500);
+        oracle.updateRSETHPrice();
+        assertTrue(wm.paused(), "5% slash must pause WM via breaker");
+        vm.startPrank(ADMIN_ADDR);
+        oracle.unpause();
+        oracle.setPricePercentageLimit(0);
+        vm.stopPrank();
+        oracle.updateRSETHPrice();
+        vm.startPrank(ADMIN_ADDR);
+        wm.unpause();
+        pool.unpause();
+        vm.stopPrank();
+
+        (uint256 done, uint256 firstRevert,) = _completeInOrder();
+        (uint256 remSum, uint256 remCount) = _remainingClaims();
+        uint256 bal = steth.balanceOf(WM);
+        shortfall0 = remSum - bal;
+        console2.log("topup: completed", done);
+        console2.log("topup: firstRevertNonce", firstRevert);
+        console2.log("topup: frozen count", remCount);
+        console2.log("topup: remaining claims", remSum);
+        console2.log("topup: WM balance", bal);
+        console2.log("topup: shortfall", shortfall0);
+        assertTrue(firstRevert != type(uint256).max, "tail completion must revert");
+        assertGt(remSum, bal, "shortfall must exist");
+        assertApproxEqAbs(shortfall0, 14545610561621045835, 1e15, "shortfall matches f5 test (14.5456... stETH)");
+        assertTrue(_frozenCompletionReverts(), "frozen completion reverts at shortfall state");
+    }
+
+    /// @dev (a) unlockQueue for the next locked batch.
+    function _attemptUnlockQueue(uint256 shortfall0) internal {
+        address freshUser = makeAddr("postShortfallWithdrawer");
+        deal(RSETH, freshUser, 100 ether);
+        vm.startPrank(freshUser);
+        IERC20Min(RSETH).approve(WM, type(uint256).max);
+        wm.initiateWithdrawal(STETH, 100 ether, "");
+        vm.stopPrank();
+        userOfNonce[wm.nextUnusedNonce(STETH) - 1] = freshUser;
+
+        vm.prank(ASSET_TRANSFER_ADDR);
+        pool.transferAssetToLRTUnstakingVault(STETH, 1_000 ether);
+
+        uint256 balBefore = steth.balanceOf(WM);
+        vm.prank(OPERATOR_ADDR);
+        (uint256 burned, uint256 unlockedAmt) =
+            wm.unlockQueue(STETH, type(uint256).max, 0, 0, type(uint256).max, type(uint256).max);
+        uint256 balAfter = steth.balanceOf(WM);
+        _censusFresh();
+        console2.log("a: burned", burned);
+        console2.log("a: unlockedAmt", unlockedAmt);
+        console2.log("a: WM bal delta", balAfter - balBefore);
+        console2.log("a: shortfall after unlock", _shortfall());
+        assertGt(unlockedAmt, 0, "unlock must process the fresh batch");
+        assertApproxEqAbs(balAfter - balBefore, unlockedAmt, 1e12, "unlock redeems exactly the newly unlocked sum");
+        assertApproxEqAbs(_shortfall(), shortfall0, 1e12, "shortfall vs frozen four unchanged by unlockQueue");
+        // The new redemption funds let the operator pay the frozen four, but
+        // the deficit is conserved exactly: completing in nonce order still
+        // hits a revert, now at the fresh batch's tail. unlockQueue shifts
+        // who freezes; it does not reduce the shortfall by one wei.
+        (uint256 doneA, uint256 firstRevertA,) = _completeInOrder();
+        console2.log("a: completions after unlock", doneA);
+        console2.log("a: firstRevertNonce after unlock", firstRevertA);
+        console2.log("a: shortfall after completion pass", _shortfall());
+        assertTrue(firstRevertA != type(uint256).max, "tail completion still reverts after unlockQueue");
+        assertApproxEqAbs(_shortfall(), shortfall0, 1e12, "shortfall conserved through unlock + completions");
+        assertTrue(_frozenCompletionReverts(), "frozen completion still reverts after unlockQueue");
+    }
+
+    /// @dev (b) DepositPool asset transfers: no wired path names WM.
+    function _attemptDepositPoolTransfers(uint256 shortfall0) internal {
+        assertEq(pool.isNodeDelegator(WM), 0, "WM is not a node delegator");
+        address[] memory queue = pool.getNodeDelegatorQueue();
+        for (uint256 i = 0; i < queue.length; i++) {
+            assertTrue(queue[i] != WM, "WM not in NDC queue");
+        }
+        uint256 wmBal = steth.balanceOf(WM);
+        uint256 vaultBal = steth.balanceOf(VAULT);
+        vm.prank(ASSET_TRANSFER_ADDR);
+        pool.transferAssetToLRTUnstakingVault(STETH, 100 ether);
+        assertEq(steth.balanceOf(WM), wmBal, "vault transfer does not touch WM");
+        assertApproxEqAbs(steth.balanceOf(VAULT) - vaultBal, 100 ether, 1e12, "vault received the transfer");
+
+        uint256 ndc0Bal = steth.balanceOf(queue[0]);
+        vm.prank(ASSET_TRANSFER_ADDR);
+        pool.transferAssetToNodeDelegator(0, STETH, 100 ether);
+        assertEq(steth.balanceOf(WM), wmBal, "NDC transfer does not touch WM");
+        assertApproxEqAbs(steth.balanceOf(queue[0]) - ndc0Bal, 100 ether, 1e12, "NDC0 received the transfer");
+
+        // Destination is index-based; an out-of-range index reverts and no
+        // in-range index names WM (asserted above).
+        vm.prank(ASSET_TRANSFER_ADDR);
+        vm.expectRevert();
+        pool.transferAssetToNodeDelegator(queue.length + 100, STETH, 1 ether);
+
+        assertApproxEqAbs(_shortfall(), shortfall0, 1e12, "shortfall unchanged by DepositPool transfers");
+        assertTrue(_frozenCompletionReverts(), "frozen completion still reverts after DepositPool transfers");
+    }
+
+    /// @dev Disclosure probe: the only DepositPool route to WM requires the
+    /// admin to first add WM to the node-delegator queue. That is a
+    /// discretionary privileged reconfiguration (admin queue edit +
+    /// asset-transfer role), not a recovery path wired into the withdrawal
+    /// mechanism. Demonstrate it mechanically with a partial amount.
+    function _probeQueueCorruption(uint256 shortfall0) internal {
+        address[] memory addWm = new address[](1);
+        addWm[0] = WM;
+        vm.startPrank(ADMIN_ADDR);
+        if (pool.getNodeDelegatorQueue().length >= pool.maxNodeDelegatorLimit()) {
+            pool.updateMaxNodeDelegatorLimit(pool.getNodeDelegatorQueue().length + 1);
+        }
+        pool.addNodeDelegatorContractToQueue(addWm);
+        vm.stopPrank();
+        uint256 wmIndex = pool.getNodeDelegatorQueue().length - 1;
+        assertEq(pool.getNodeDelegatorQueue()[wmIndex], WM, "admin appended WM to NDC queue");
+        uint256 wmBal = steth.balanceOf(WM);
+        vm.prank(ASSET_TRANSFER_ADDR);
+        pool.transferAssetToNodeDelegator(wmIndex, STETH, 1 ether);
+        assertApproxEqAbs(steth.balanceOf(WM) - wmBal, 1 ether, 1e12, "queue-corruption route mechanically moves funds");
+        uint256 shortfallC = _shortfall();
+        console2.log("probe: shortfall after 1 ether privileged transfer", shortfallC);
+        assertApproxEqAbs(shortfallC, shortfall0 - 1 ether, 1e12, "privileged transfer reduces shortfall only by its amount");
+        (uint256 doneC, uint256 firstRevertC,) = _completeInOrder();
+        console2.log("probe: completions after partial transfer", doneC);
+        assertTrue(firstRevertC != type(uint256).max, "tail still frozen after partial privileged transfer");
+        assertApproxEqAbs(_shortfall(), shortfallC, 1e12, "shortfall conserved through partial-transfer completions");
+        // WM cannot even be removed cleanly: removal calls NDC interface
+        // functions WM does not implement (and WM holds LST balance).
+        vm.prank(ADMIN_ADDR);
+        try pool.removeNodeDelegatorContractFromQueue(WM) {
+            console2.log("probe: WM removed from queue");
+        } catch {
+            console2.log("probe: WM removal reverts (not a real NDC)");
+        }
+    }
+
+    /// @notice P-R1-4: after the f=5% shortfall state (4 frozen requests,
+    /// shortfall 14.545610561621045835 stETH), attempt every in-protocol
+    /// recovery route as the live role holders and show the shortfall is
+    /// unchanged by all of them; only a discretionary external transfer
+    /// restores the frozen completions.
+    function test_noInProtocolTopUp_afterShortfall() public {
+        uint256 shortfall0 = _reachF5Shortfall();
+
+        // (a) unlockQueue for the next locked batch
+        _attemptUnlockQueue(shortfall0);
+
+        // (b) DepositPool asset transfers
+        _attemptDepositPoolTransfers(shortfall0);
+
+        // (c) sweepRemainingAssets
+        vm.prank(MANAGER_ADDR);
+        vm.expectRevert(abi.encodeWithSignature("PendingWithdrawalsExist()"));
+        wm.sweepRemainingAssets(STETH);
+        assertTrue(_frozenCompletionReverts(), "frozen completion still reverts after sweep attempt");
+
+        // disclosure probe (admin queue corruption)
+        _probeQueueCorruption(shortfall0);
+
+        // only a discretionary external transfer restores completions
+        uint256 shortfallF = _shortfall();
+        vm.prank(SINK);
+        steth.transfer(WM, shortfallF + 1 ether);
+        (uint256 doneF, uint256 firstRevertF,) = _completeInOrder();
+        (uint256 remSumF, uint256 remCountF) = _remainingClaims();
+        console2.log("final: completed", doneF);
+        console2.log("final: remaining claims", remSumF);
+        console2.log("final: remaining count", remCountF);
+        assertEq(firstRevertF, type(uint256).max, "external transfer restores completions");
+        assertGe(steth.balanceOf(WM), remSumF, "balance covers remaining claims after external transfer");
     }
 }
